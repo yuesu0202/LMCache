@@ -39,3 +39,10 @@ object is stored as a raw ``.data`` file whose name encodes the full
 
     # With a CRC32 check on every load
     --l2-adapter '{"type": "fs", "base_path": "/data/lmcache/l2", "checksum": "crc32"}'
+
+**Sharing a folder:** several servers can use one ``base_path``. Each writes an
+object to a ``.tmp`` file of its own and renames it into place, so servers that
+store the same key at the same time do not disturb each other. A crash can leave
+``.tmp`` files behind, which no server reuses or removes. With all servers
+stopped, ``lmcache tool fsck`` lists them; add ``--tmp-dir`` if you set
+``relative_tmp_dir``.

@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Iterator, Optional, Union
 import asyncio
 import ctypes
 import errno
+import hashlib
 import os
+import secrets
 import threading
 import zlib
 
@@ -284,9 +286,10 @@ class FSL2Adapter(L2AdapterInterface):
         self._base_path = Path(base)
         self._base_path.mkdir(parents=True, exist_ok=True)
 
-        # Temp-file strategy aligned with FSConnector:
-        # if relative_tmp_dir is set, write to a sub-dir;
-        # otherwise fall back to a .tmp suffix.
+        # Staging files go to relative_tmp_dir if it is set, else to base_path.
+        # Their names differ per adapter, because servers that share a folder
+        # can store the same key at the same time.
+        self._staging_id = secrets.token_hex(16)
         self._relative_tmp_dir: Optional[Path] = None
         if config.relative_tmp_dir is not None:
             self._relative_tmp_dir = Path(config.relative_tmp_dir)
@@ -554,18 +557,14 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
 
-        When ``relative_tmp_dir`` is configured, the temp file
-        is placed under that sub-directory (same behaviour as
-        ``FSConnector._get_file_and_tmp_path``).  Otherwise a
-        ``.tmp`` suffix is used.
+        The temp file is placed under ``relative_tmp_dir`` when that is
+        configured.  Its name is a digest of this adapter and the key, so no
+        other adapter uses it and it never exceeds the file name limit.
         """
         fname = encode_fs_filename(key)
-        final = self._base_path / fname
-        if self._relative_tmp_dir is not None:
-            tmp = self._base_path / self._relative_tmp_dir / fname
-        else:
-            tmp = final.with_suffix(".tmp")
-        return final, tmp
+        digest = hashlib.sha256(f"{self._staging_id}{fname}".encode()).hexdigest()
+        tmp_dir = self._base_path / (self._relative_tmp_dir or "")
+        return self._base_path / fname, tmp_dir / f"{digest}.tmp"
 
     # ---- O_DIRECT helpers -----------------------------------------------
 
