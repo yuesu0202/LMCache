@@ -129,7 +129,12 @@ class InstanceLivenessTarget(Protocol):
 
 One protocol covers both reaper-driven roles. The transfer modules override the
 liveness methods (`touch`/`reap`/`count`); `BlendModule` overrides only
-`drop_instance_state` to drop its mirrored CB state. `ManagementModule` receives
+`drop_instance_state` to drop its mirrored CB state. `LookupModule` tracks no
+instances; it uses the scan to suspend the unfinished lookups of engines with no
+registered worker (matched by `engine_id`; lookups sent without one are left
+alone), which would otherwise take new L1 read locks. A suspended lookup is
+submitted again, at the end of the queue, when its engine polls it. Without the
+reaper (timeout `0`) no lookup is suspended. `ManagementModule` receives
 all targets in a single injected list. `ListWorkerSets` reads the current
 primary KV registries without refreshing liveness. Explicit set unregister
 uses the same `drop_instance_state` fan-out as the reaper.

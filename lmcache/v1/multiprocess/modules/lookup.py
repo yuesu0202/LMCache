@@ -33,6 +33,7 @@ from lmcache.v1.multiprocess.engine_context import (
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
     EngineModule,
+    InstanceLivenessTarget,
     ModuleBuildContext,
 )
 from lmcache.v1.multiprocess.kv_load_policy import (
@@ -277,6 +278,16 @@ class _PrefetchJob:
     # Set once the prefetch result can be queried. ``wait_prefetch_status``
     # waits on it.
     finished: threading.Event = field(default_factory=threading.Event)
+    # What to submit again if the engine returns after its job was suspended,
+    # and which registration tells that the engine is there. ``engine_id`` is
+    # None for clients that send none; their jobs are never suspended.
+    spec: PrefetchTaskSpec | None = None
+    world_size: int = 0
+    engine_id: str | None = None
+    # The prefetch was abandoned because the engine has no registered worker.
+    suspended: bool = False
+    # Callers blocked in ``wait_prefetch_status``: someone wants the result.
+    num_waiters: int = 0
 
     @property
     def chunk_size(self) -> int:
@@ -284,7 +295,7 @@ class _PrefetchJob:
         return self.token_hasher.chunk_size
 
 
-class LookupModule(DiscoverableModule, EngineModule):
+class LookupModule(DiscoverableModule, EngineModule, InstanceLivenessTarget):
     """Handles lookup, prefetch polling, lock release, and session lifecycle.
 
     Owns the prefetch-job bookkeeping (``_prefetch_jobs``) and exposes
@@ -344,6 +355,40 @@ class LookupModule(DiscoverableModule, EngineModule):
         listeners = self._ctx.session_manager.destroy_listeners
         if self._release_unconsumed_lookup in listeners:
             listeners.remove(self._release_unconsumed_lookup)
+
+    def reap_stale_instances(
+        self, reap_timeout_s: float, registration_grace_s: float
+    ) -> list[int]:
+        """Suspend the unfinished lookups of engines with no registered worker.
+
+        Such an engine cannot load KV, but its lookups would still take L1 read
+        locks and hold back the other engines' prefetches until they expire. A
+        suspended lookup starts again when the engine polls it. A finished one
+        keeps its result and read locks, which are left to the engine or the
+        TTL: the engine may only be asleep.
+
+        Args:
+            reap_timeout_s: Unused; the transfer modules decide who is gone.
+            registration_grace_s: Unused, likewise.
+
+        Returns:
+            An empty list: this module tracks no instances.
+        """
+        registry = self._ctx.layout_desc_registry
+        with self._prefetch_job_lock:
+            for job in self._prefetch_jobs.values():
+                if job.engine_id is None or job.spec is None:
+                    continue
+                if job.finished.is_set() or job.suspended or job.num_waiters:
+                    continue
+                registration = registry.get_registration(
+                    job.model_name, job.world_size, job.engine_id
+                )
+                if registration is not None:
+                    continue
+                job.suspended = True
+                self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+        return []
 
     # -----------------------------------------------------------------
     # Handlers
@@ -615,6 +660,9 @@ class LookupModule(DiscoverableModule, EngineModule):
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
                 finished=finished,
+                spec=spec,
+                world_size=world_size,
+                engine_id=engine_id,
             )
         )
 
@@ -631,8 +679,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             FULL coverage is advisory and available for recurrent groups.
             Polling a completed job consumes it.
         """
-        with self._prefetch_job_lock:
-            job = self._prefetch_jobs.get(request_id)
+        job = self._get_prefetch_job(request_id)
         if job is None:
             logger.warning(
                 "Prefetch job for request %s not found (already completed or invalid)",
@@ -662,8 +709,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             Hit tokens (int) when done, None if the wait timed out, 0 if the
             request_id is unknown (already completed and consumed, or invalid).
         """
-        with self._prefetch_job_lock:
-            job = self._prefetch_jobs.get(request_id)
+        job = self._get_prefetch_job(request_id, num_waiters=1)
         if job is None:
             logger.warning(
                 "Prefetch job for request %s not found (already completed or invalid)",
@@ -671,9 +717,13 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return 0
 
-        if not job.finished.wait(timeout):
-            return None
-        return self.query_prefetch_status(request_id).restorable_hit_tokens
+        try:
+            if not job.finished.wait(timeout):
+                return None
+            return self.query_prefetch_status(request_id).restorable_hit_tokens
+        finally:
+            with self._prefetch_job_lock:
+                job.num_waiters -= 1
 
     @request_handler(HandlerType.BLOCKING)
     def free_lookup_locks(
@@ -922,6 +972,28 @@ class LookupModule(DiscoverableModule, EngineModule):
     def _register_prefetch_job(self, job: _PrefetchJob) -> None:
         with self._prefetch_job_lock:
             self._prefetch_jobs[job.request_id] = job
+
+    def _get_prefetch_job(
+        self, request_id: str, num_waiters: int = 0
+    ) -> _PrefetchJob | None:
+        """Return the job its engine asks for, starting it again if suspended.
+
+        Args:
+            request_id: The external request ID passed in the lookup key.
+            num_waiters: Callers to add to the job's ``num_waiters``.
+        """
+        with self._prefetch_job_lock:
+            job = self._prefetch_jobs.get(request_id)
+            if job is None:
+                return None
+            if job.suspended and job.spec is not None:
+                job.finished.clear()
+                job.handle = self._ctx.storage_manager.submit_prefetch_task(
+                    job.spec, external_request_id=request_id
+                )
+                job.suspended = False
+            job.num_waiters += num_waiters
+        return job
 
     def _register_empty_prefetch_job(
         self,
