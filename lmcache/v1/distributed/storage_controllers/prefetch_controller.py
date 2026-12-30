@@ -1233,7 +1233,7 @@ class PrefetchController(StorageControllerInterface):
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
         waits. Account for outstanding lookups once per non-empty pass.
         """
-        queue = self._high_priority_queue or self._pending_queue
+        queue = self._next_queue()
         if not queue:
             return
 
@@ -1253,12 +1253,22 @@ class PrefetchController(StorageControllerInterface):
                 if request is not None:
                     self._abort_request(request)
 
-            queue = self._high_priority_queue or self._pending_queue
+            queue = self._next_queue()
             if not queue:
                 return
             request = self._in_flight_requests.get(request_id)
             if request is not None and request.phase == PrefetchPhase.LOOKUP:
                 lookup_bytes += request.get_max_load_bytes()
+
+    def _next_queue(self) -> deque[tuple[PrefetchRequestId, PrefetchTaskSpec]]:
+        """Return the queue to start from, after dropping abandoned requests at
+        its head: loading them would only take L1 room from the ones behind."""
+        while queue := self._high_priority_queue or self._pending_queue:
+            with self._prefetch_results_lock:
+                if queue[0][0] in self._requests_awaiting_result:
+                    break
+            queue.popleft()
+        return queue
 
     def _can_admit_new_prefetch(
         self, spec: PrefetchTaskSpec, lookup_bytes: int

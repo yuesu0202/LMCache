@@ -112,7 +112,10 @@ is read-locked its row's `num_kv_readers` times for the caller.
 nobody will query. A finished request loses its result, and the call returns
 the read locks it retained (key to L1 manager id) for the caller to release. A
 request still in progress publishes no result when it finishes and releases
-its own locks then; the call returns an empty map. A request whose result was
+its own locks then; the call returns an empty map. A request still queued is
+dropped once it reaches the head of its queue, without a lookup or a load, so
+it neither waits for L1 room nor takes it from the requests behind it; the
+call returns an empty map. A request whose result was
 already queried is left unchanged, and the call returns an empty map.
 
 ## Admission

@@ -96,6 +96,7 @@ row 3  g1 r1  [ key ]   [ key ]   [ key ]                       sliding_window_s
 
   | Task state when abandoned | Who releases, and when |
   |---|---|
+  | still queued | nobody: it holds no lock yet, and the prefetch controller drops it when its turn comes |
   | lookup or load in flight | the prefetch controller, when the task finishes: no result is stored and every lock it took is returned |
   | finished, result not queried | the StorageManager, in the call: each hit key gives back its row's `num_kv_readers` read locks on the L1 manager that holds it |
   | result already queried | nobody: the locks belong to the caller, who releases them with `finish_read` |
